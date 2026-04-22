@@ -1,0 +1,4 @@
+tasks.db
+*.db
+*.log
+go-csr-quick
