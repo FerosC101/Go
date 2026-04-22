@@ -1,85 +1,62 @@
 package main
 
 import (
-	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"strconv"
 	"strings"
 
-	_ "modernc.org/sqlite"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
 )
 
 type Task struct {
-	ID    int64  `json:"id"`
-	Title string `json:"title"`
-	Done  bool   `json:"done"`
+	ID    uint   `json:"id" gorm:"primaryKey"`
+	Title string `json:"title" gorm:"type:text;not null"`
+	Done  bool   `json:"done" gorm:"not null;default:false"`
 }
 
-// Repository (DB)
-type TaskRepo struct{ db *sql.DB }
+// Repository (ORM)
+type TaskRepo struct{ db *gorm.DB }
 
-func NewTaskRepo(db *sql.DB) *TaskRepo { return &TaskRepo{db: db} }
+func NewTaskRepo(db *gorm.DB) *TaskRepo { return &TaskRepo{db: db} }
 
 func (r *TaskRepo) Init() error {
-	_, err := r.db.Exec(`
-		CREATE TABLE IF NOT EXISTS tasks (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			title TEXT NOT NULL,
-			done INTEGER NOT NULL DEFAULT 0
-		);
-	`)
-	return err
+	return r.db.AutoMigrate(&Task{})
 }
 
 func (r *TaskRepo) Create(title string) (Task, error) {
-	res, err := r.db.Exec(`INSERT INTO tasks(title, done) VALUES(?, 0)`, title)
-	if err != nil {
+	t := Task{Title: title, Done: false}
+	if err := r.db.Create(&t).Error; err != nil {
 		return Task{}, err
 	}
-	id, _ := res.LastInsertId()
-	return Task{ID: id, Title: title, Done: false}, nil
+	return t, nil
 }
 
 func (r *TaskRepo) List() ([]Task, error) {
-	rows, err := r.db.Query(`SELECT id, title, done FROM tasks ORDER BY id ASC`)
-	if err != nil {
+	var out []Task
+	if err := r.db.Order("id ASC").Find(&out).Error; err != nil {
 		return nil, err
-	}
-	defer rows.Close()
-
-	out := make([]Task, 0)
-	for rows.Next() {
-		var t Task
-		var doneInt int
-		if err := rows.Scan(&t.ID, &t.Title, &doneInt); err != nil {
-			return nil, err
-		}
-		t.Done = doneInt == 1
-		out = append(out, t)
 	}
 	return out, nil
 }
 
-func (r *TaskRepo) MarkDone(id int64) (Task, error) {
-	res, err := r.db.Exec(`UPDATE tasks SET done = 1 WHERE id = ?`, id)
-	if err != nil {
+func (r *TaskRepo) MarkDone(id uint) (Task, error) {
+	var t Task
+	if err := r.db.First(&t, id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return Task{}, fmt.Errorf("task not found")
+		}
 		return Task{}, err
-	}
-	affected, _ := res.RowsAffected()
-	if affected == 0 {
-		return Task{}, fmt.Errorf("task not found")
 	}
 
-	var t Task
-	var doneInt int
-	err = r.db.QueryRow(`SELECT id, title, done FROM tasks WHERE id = ?`, id).Scan(&t.ID, &t.Title, &doneInt)
-	if err != nil {
+	t.Done = true
+	if err := r.db.Save(&t).Error; err != nil {
 		return Task{}, err
 	}
-	t.Done = doneInt == 1
 	return t, nil
 }
 
@@ -98,7 +75,7 @@ func (s *TaskService) Create(title string) (Task, error) {
 
 func (s *TaskService) List() ([]Task, error) { return s.repo.List() }
 
-func (s *TaskService) MarkDone(id int64) (Task, error) { return s.repo.MarkDone(id) }
+func (s *TaskService) MarkDone(id uint) (Task, error) { return s.repo.MarkDone(id) }
 
 // Controller
 type TaskController struct{ service *TaskService }
@@ -146,11 +123,12 @@ func (c *TaskController) MarkDone(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	id, err := strconv.ParseInt(parts[1], 10, 64)
+	id64, err := strconv.ParseUint(parts[1], 10, 64)
 	if err != nil {
 		http.Error(w, "invalid id", http.StatusBadRequest)
 		return
 	}
+	id := uint(id64)
 	t, err := c.service.MarkDone(id)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
@@ -160,11 +138,10 @@ func (c *TaskController) MarkDone(w http.ResponseWriter, r *http.Request) {
 }
 
 func main() {
-	db, err := sql.Open("sqlite", "tasks.db")
+	db, err := gorm.Open(sqlite.Open("tasks.db"), &gorm.Config{})
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer db.Close()
 
 	repo := NewTaskRepo(db)
 	if err := repo.Init(); err != nil {
